@@ -4,7 +4,7 @@
 ![C++20](https://img.shields.io/badge/C%2B%2B-20-blue.svg)
 ![License](https://img.shields.io/badge/license-MIT-green.svg)
 
-A high-throughput, fault-tolerant C++20 notification delivery engine built for multi-tenant workloads. Engineered with lock-free work-stealing queues, zero-allocation hot paths, sharded Redis idempotency, per-tenant noisy-neighbor isolation, circuit breakers, and Prometheus observability—verified across 23 unit/stress suites under **ASan, TSan, and UBSan**.
+A high-throughput, fault-tolerant C++20 notification delivery engine built for multi-tenant workloads. Engineered with lock-free work-stealing queues, zero-allocation hot paths, sharded Redis idempotency, per-tenant noisy-neighbor isolation, circuit breakers, and a one-command Prometheus + Grafana observability stack—verified across **23 unit/stress suites under ASan, TSan, and UBSan** and sustained at **1.32M msg/s with zero messages lost**.
 
 ---
 
@@ -34,18 +34,38 @@ flowchart LR
 
 ---
 
-## Core Engineering Highlights
+## Live Observability (Docker Compose + Prometheus + Grafana)
 
-* **Lock-Free & Cache-Friendly Concurrency:** Power-of-two ring-buffer `LockFreeDeque` with `alignas(64)` cache-line padding separating `head_`, `tail_`, and read-only metadata to eliminate false sharing across worker threads.
-* **Zero-Allocation Hot Paths:** `thread_local` OpenSSL `EVP_MD_CTX` reuse, compile-time LUT hex encoding, `std::string_view` case-insensitive routing, fixed-point `int64_t` millitoken atomics, and `thread_local` log buffers.
-* **Distributed Idempotency:** Atomic Redis `SET NX EX` backed by an 8-connection lock-free `RedisConnectionPool`, with automatic fallback to a bounded local LRU cache if Redis is unreachable.
-* **Multi-Tenant Isolation:** Dedicated per-tenant `alignas(64)` token buckets (`std::shared_mutex` map) paired with a global system ceiling so a noisy tenant cannot starve others.
-* **Fault Tolerance & Graceful Shutdown:** Per-(provider, channel) `CircuitBreaker`, poison-pill detection, non-blocking delayed retry scheduler with jittered backoff, sanitized `DlqManager` (RabbitMQ + append-only fallback), 80% queue-depth backpressure shedding, and `SIGINT`/`SIGTERM` in-flight draining.
-* **Hardened Observability:** Prometheus `/metrics` endpoint with `select()`-based non-blocking accept loops, 5s `SO_RCVTIMEO`/`SO_SNDTIMEO` socket timeouts, and strict path validation.
+![Live Grafana Observability Dashboard](docs/grafana-dashboard.png)
+
+Spin up the full stack (**Engine load generator + Redis + RabbitMQ + Prometheus + auto-provisioned 6-panel Grafana dashboard**) with one command:
+
+```bash
+docker compose up --build
+```
+
+* **Grafana Dashboard:** `http://localhost:3000` (anonymous admin enabled; open **Dashboards → Notification Engine**)
+* **Prometheus UI:** `http://localhost:9091` (scrapes `engine:9090/metrics` every 2s)
+* **RabbitMQ Management:** `http://localhost:15672`
 
 ---
 
-## Benchmarks (Before vs. After Optimization)
+## Sustained Load Test & Tail Latency (`engine_loadtest`)
+
+Measured across **600,000 notifications** (4 producers, 4 workers, Release build) with strict zero-loss accounting (`submitted == delivered + dlq_routed + rate_limited + deduplicated + backpressure_dropped`):
+
+| Scenario | Messages | Throughput (msg/s) | p50 (µs) | p95 (µs) | p99 (µs) | p99.9 (µs) | Delivered | Rate-Limited | DLQ | Lost |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **1. Steady-State** | 200,000 | **1,324,030** | 868.4 | 14,707.0 | 22,740.2 | 26,186.8 | 200,000 | 0 | 0 | **0** |
+| **2. Noisy-Neighbor** | 200,000 | **1,110,015** | 2,296.6 | 5,418.7 | 18,150.1 | 19,693.5 | 40,519 | 159,481 | 0 | **0** |
+| **3. Chaos / Fault** | 200,000 | **652,062** | 1.6 | 16,789.3 | 22,243.8 | 22,575.3 | 126,734 | 0 | 73,266 | **0** |
+
+* **Noisy-Neighbor Isolation:** `tenant_noisy` throttled to `0.32%` acceptance (`519 / 160,000`) while `tenant_good` maintained **`100.00%` acceptance (`40,000 / 40,000`)** at `18.18 ms` p99.
+* **Chaos Recovery:** Verified full circuit breaker lifecycle (`CLOSED → OPEN → HALF_OPEN → CLOSED`) with exponential jittered retries and `73,266` sanitized payloads safely routed to DLQ.
+
+---
+
+## Micro-Benchmarks (Before vs. After Optimization)
 
 Measured with **Google Benchmark** (`Release` build, 5 repetitions, median latency reported) on a 12-core x86_64 host with local Redis (`127.0.0.1:6379`). Raw exports are committed in [`before.json`](before.json) and [`after.json`](after.json).
 
@@ -63,6 +83,17 @@ Measured with **Google Benchmark** (`Release` build, 5 repetitions, median laten
 
 ---
 
+## Core Engineering Highlights
+
+* **Lock-Free & Cache-Friendly Concurrency:** Power-of-two ring-buffer `LockFreeDeque` with `alignas(64)` cache-line padding separating `head_`, `tail_`, and read-only metadata to eliminate false sharing across worker threads.
+* **Zero-Allocation Hot Paths:** `thread_local` OpenSSL `EVP_MD_CTX` reuse, compile-time LUT hex encoding, `std::string_view` case-insensitive routing, fixed-point `int64_t` millitoken atomics, and `thread_local` log buffers.
+* **Distributed Idempotency:** Atomic Redis `SET NX EX` backed by an 8-connection lock-free `RedisConnectionPool`, with automatic fallback to a bounded local LRU cache if Redis is unreachable.
+* **Multi-Tenant Isolation:** Dedicated per-tenant `alignas(64)` token buckets (`std::shared_mutex` map) paired with a global system ceiling so a noisy tenant cannot starve others.
+* **Fault Tolerance & Graceful Shutdown:** Per-(provider, channel) `CircuitBreaker`, poison-pill detection, non-blocking delayed retry scheduler with jittered backoff, sanitized `DlqManager` (RabbitMQ + append-only fallback), 80% queue-depth backpressure shedding, and `SIGINT`/`SIGTERM` in-flight draining.
+* **Hardened Observability:** Prometheus `/metrics` endpoint with `select()`-based non-blocking accept loops, 5s `SO_RCVTIMEO`/`SO_SNDTIMEO` socket timeouts, and strict path validation.
+
+---
+
 ## Build & Test
 
 ### Linux (Ubuntu / Debian)
@@ -72,10 +103,13 @@ sudo apt-get install -y build-essential cmake ninja-build libssl-dev libhiredis-
 
 # Configure & build
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
-cmake --build build --target engine_tests notification_engine --parallel
+cmake --build build --target engine_tests notification_engine engine_loadtest --parallel
 
 # Run all 23 unit & stress tests
 ctest --test-dir build --output-on-failure
+
+# Run sustained load & tail-latency benchmark
+./build/engine_loadtest --scenario all --messages 200000 --producers 4 --workers 4
 ```
 
 ### Windows (MSVC + vcpkg)
@@ -86,9 +120,10 @@ cmake -B build ^
 
 cmake --build build --config Release
 ctest --test-dir build -C Release --output-on-failure
+.\build\Release\engine_loadtest.exe
 ```
 
-### Reproducing Benchmarks
+### Reproducing Micro-Benchmarks
 ```bash
 ./build/Release/engine_bench \
   --benchmark_out=after.json \
