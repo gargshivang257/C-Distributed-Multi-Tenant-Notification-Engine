@@ -109,7 +109,12 @@ private:
     std::deque<NotificationPayload> ready_retry_queue_;
     std::atomic<bool> has_ready_retries_{false};
 
+    struct alignas(64) PaddedMutex {
+        std::mutex mutex;
+    };
+
     std::vector<std::unique_ptr<LockFreeDeque>> local_caches_;
+    std::vector<std::unique_ptr<PaddedMutex>> local_queue_mutexes_;
 };
 
 #endif

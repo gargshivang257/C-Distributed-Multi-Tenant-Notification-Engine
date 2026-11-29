@@ -49,10 +49,12 @@ WorkerPool::WorkerPool(size_t total_threads,
     dlq_manager_ = std::make_unique<DlqManager>(&client_, config_.dlq_fallback_path);
 
     local_caches_.reserve(total_threads_);
+    local_queue_mutexes_.reserve(total_threads_);
     for (size_t i = 0; i < total_threads_; ++i) {
         auto deque = std::make_unique<LockFreeDeque>(config_.deque_capacity);
         total_capacity_ += deque->Capacity();
         local_caches_.push_back(std::move(deque));
+        local_queue_mutexes_.push_back(std::make_unique<PaddedMutex>());
     }
 }
 
@@ -125,8 +127,16 @@ bool WorkerPool::RetryQueuesEmpty() {
 }
 
 void WorkerPool::DrainRemainingToDlq() {
-    for (auto& deque : local_caches_) {
-        while (auto payload = deque->PopBack()) {
+    for (size_t i = 0; i < local_caches_.size(); ++i) {
+        while (true) {
+            std::optional<NotificationPayload> payload;
+            {
+                std::lock_guard<std::mutex> lock(local_queue_mutexes_[i]->mutex);
+                payload = local_caches_[i]->PopBack();
+            }
+            if (!payload) {
+                break;
+            }
             total_queue_depth_.fetch_sub(1, std::memory_order_relaxed);
             dlq_manager_->RouteToDeadLetter(
                 *payload, ErrorCategory::TRANSIENT_HTTP_5XX, "shutdown_drain");
@@ -198,7 +208,12 @@ bool WorkerPool::EnqueuePayload(NotificationPayload payload, bool is_critical) {
     }
 
     std::string tenant_id = payload.tenant_id;
-    if (!local_caches_[target_worker]->PushBack(std::move(payload))) [[unlikely]] {
+    bool pushed = false;
+    {
+        std::lock_guard<std::mutex> lock(local_queue_mutexes_[target_worker]->mutex);
+        pushed = local_caches_[target_worker]->PushBack(std::move(payload));
+    }
+    if (!pushed) [[unlikely]] {
         MetricsEngine::Instance().IncrementBackpressureDrops(tenant_id);
         return false;
     }
@@ -304,19 +319,21 @@ void WorkerPool::ProcessPayload(const NotificationPayload& payload, size_t worke
     if (delivered) [[likely]] {
         breaker->RecordSuccess();
 
-        thread_local std::string log_buf;
-        log_buf.clear();
-        log_buf.append("[WORKER #");
-        AppendNumber(log_buf, worker_id);
-        log_buf.append("][");
-        log_buf.append(payload.tenant_id);
-        log_buf.append("] Routed message: ");
-        log_buf.append(payload.message_id);
-        log_buf.append(" via Optimized Channel: -> [");
-        log_buf.append(dynamic_route);
-        log_buf.push_back(']');
+        if (SafeLogger::Instance().IsEnabled()) {
+            thread_local std::string log_buf;
+            log_buf.clear();
+            log_buf.append("[WORKER #");
+            AppendNumber(log_buf, worker_id);
+            log_buf.append("][");
+            log_buf.append(payload.tenant_id);
+            log_buf.append("] Routed message: ");
+            log_buf.append(payload.message_id);
+            log_buf.append(" via Optimized Channel: -> [");
+            log_buf.append(dynamic_route);
+            log_buf.push_back(']');
 
-        SafeLogger::Instance().LogLine(log_buf);
+            SafeLogger::Instance().LogLine(log_buf);
+        }
         return;
     }
 
@@ -340,7 +357,11 @@ void WorkerPool::ProcessPayload(const NotificationPayload& payload, size_t worke
 
 void WorkerPool::CriticalWorkerLoop(std::stop_token stop_token, size_t worker_id) {
     while (!stop_token.stop_requested()) {
-        std::optional<NotificationPayload> payload = local_caches_[worker_id]->PopBack();
+        std::optional<NotificationPayload> payload;
+        {
+            std::lock_guard<std::mutex> lock(local_queue_mutexes_[worker_id]->mutex);
+            payload = local_caches_[worker_id]->PopBack();
+        }
         if (payload) {
             total_queue_depth_.fetch_sub(1, std::memory_order_relaxed);
         }
@@ -374,7 +395,11 @@ void WorkerPool::DynamicWorkerLoop(std::stop_token stop_token, size_t worker_id)
     thread_local std::string steal_log_buf;
 
     while (!stop_token.stop_requested()) {
-        std::optional<NotificationPayload> payload = local_caches_[worker_id]->PopBack();
+        std::optional<NotificationPayload> payload;
+        {
+            std::lock_guard<std::mutex> lock(local_queue_mutexes_[worker_id]->mutex);
+            payload = local_caches_[worker_id]->PopBack();
+        }
         if (payload) {
             total_queue_depth_.fetch_sub(1, std::memory_order_relaxed);
         }
@@ -398,16 +423,18 @@ void WorkerPool::DynamicWorkerLoop(std::stop_token stop_token, size_t worker_id)
 
                         if (payload) [[likely]] {
                             total_queue_depth_.fetch_sub(1, std::memory_order_relaxed);
-                            steal_log_buf.clear();
-                            steal_log_buf.append("[ATOMIC LOCK-FREE SCHEDULER] Dynamic Thread #");
-                            AppendNumber(steal_log_buf, worker_id);
-                            steal_log_buf.append(" STOLE aged message ");
-                            steal_log_buf.append(payload->message_id);
-                            steal_log_buf.append(" (Latency: ");
-                            AppendSignedNumber(steal_log_buf, delta_t);
-                            steal_log_buf.append("ms) lock-free from Thread #");
-                            AppendNumber(steal_log_buf, victim_id);
-                            SafeLogger::Instance().LogLine(steal_log_buf);
+                            if (SafeLogger::Instance().IsEnabled()) {
+                                steal_log_buf.clear();
+                                steal_log_buf.append("[ATOMIC LOCK-FREE SCHEDULER] Dynamic Thread #");
+                                AppendNumber(steal_log_buf, worker_id);
+                                steal_log_buf.append(" STOLE aged message ");
+                                steal_log_buf.append(payload->message_id);
+                                steal_log_buf.append(" (Latency: ");
+                                AppendSignedNumber(steal_log_buf, delta_t);
+                                steal_log_buf.append("ms) lock-free from Thread #");
+                                AppendNumber(steal_log_buf, victim_id);
+                                SafeLogger::Instance().LogLine(steal_log_buf);
+                            }
                             stole_any = true;
                             break;
                         }

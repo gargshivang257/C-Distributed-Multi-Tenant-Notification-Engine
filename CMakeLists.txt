@@ -134,3 +134,11 @@ target_link_libraries(engine_bench PRIVATE
     gateway_lib
     benchmark::benchmark_main
 )
+
+# --- Standalone Load & Tail-Latency Benchmark ---
+add_executable(engine_loadtest
+    bench/load_test.cpp
+)
+target_link_libraries(engine_loadtest PRIVATE
+    gateway_lib
+)
