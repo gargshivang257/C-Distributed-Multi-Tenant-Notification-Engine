@@ -1,15 +1,23 @@
 #include "gateway/IdempotencyEngine.hpp"
 #include "gateway/Logger.hpp"
+#include "gateway/MetricsEngine.hpp"
 #include <openssl/evp.h>
+#include <cstring>
 #include <iomanip>
 #include <sstream>
 
-IdempotencyEngine::IdempotencyEngine(std::chrono::seconds entry_ttl, const std::string& redis_host, int redis_port)
-    : redis_ctx_(nullptr), ttl_(entry_ttl) {
-    
-    
+IdempotencyEngine::IdempotencyEngine(std::chrono::seconds entry_ttl,
+                                     const std::string& redis_host,
+                                     int redis_port,
+                                     RedisFallbackPolicy fallback_policy,
+                                     size_t lru_capacity)
+    : redis_ctx_(nullptr),
+      ttl_(entry_ttl),
+      fallback_policy_(fallback_policy),
+      lru_capacity_(lru_capacity) {
+
     redis_ctx_ = redisConnect(redis_host.c_str(), redis_port);
-    
+
     std::stringstream log_builder;
     if (redis_ctx_ == nullptr || redis_ctx_->err) {
         if (redis_ctx_) {
@@ -59,39 +67,84 @@ std::string IdempotencyEngine::ComputeSha256(const std::string& input) const {
     return hex_stream.str();
 }
 
+bool IdempotencyEngine::TryInsertLocalLru(const std::string& composite_key) {
+    if (lru_capacity_ == 0) {
+        return false;
+    }
+
+    auto now = std::chrono::steady_clock::now();
+    auto it = lru_map_.find(composite_key);
+    if (it != lru_map_.end()) {
+        if (now < it->second->expires_at) {
+            lru_list_.splice(lru_list_.begin(), lru_list_, it->second);
+            return false; // Duplicate within TTL
+        }
+        // Expired entry: remove and re-insert below
+        lru_list_.erase(it->second);
+        lru_map_.erase(it);
+    }
+
+    if (lru_list_.size() >= lru_capacity_) {
+        const std::string& oldest_key = lru_list_.back().key;
+        lru_map_.erase(oldest_key);
+        lru_list_.pop_back();
+    }
+
+    lru_list_.push_front(LruEntry{composite_key, now + ttl_});
+    lru_map_[composite_key] = lru_list_.begin();
+    return true;
+}
+
 bool IdempotencyEngine::TryInsert(const std::string& key, const std::string& tenant_id) {
     std::lock_guard<std::mutex> lock(engine_mutex_);
-    if (redis_ctx_ == nullptr) return true; 
-
-    
     std::string composite_key = "idempotency:" + tenant_id + ":" + key;
-    
-    
-    redisReply* reply = (redisReply*)redisCommand(redis_ctx_, "SETNX %s PENDING", composite_key.c_str());
-    if (reply == nullptr) {
-        SafeLogger::Instance().LogLine("[REDIS KERNEL] Command error tracking state instance context.");
-        return true;
-    }
+    long long ttl_seconds = static_cast<long long>(ttl_.count());
 
-    long long status_code = reply->integer;
-    freeReplyObject(reply);
-
-    if (status_code == 1) {
-        
-        redisReply* expire_reply = (redisReply*)redisCommand(redis_ctx_, "EXPIRE %s %lld", 
-                                                             composite_key.c_str(), 
-                                                             static_cast<long long>(ttl_.count()));
-        if (expire_reply != nullptr) {
-            freeReplyObject(expire_reply);
+    if (redis_test_hook_) {
+        std::optional<bool> hook_res = redis_test_hook_(composite_key, ttl_seconds);
+        if (hook_res.has_value()) {
+            return *hook_res;
         }
-        return true; 
+        MetricsEngine::Instance().IncrementIngestionCount(tenant_id, 503);
+        if (fallback_policy_ == RedisFallbackPolicy::LOCAL_LRU) {
+            return TryInsertLocalLru(composite_key);
+        }
+        return false;
     }
 
-    return false; 
+    if (redis_ctx_ == nullptr) {
+        MetricsEngine::Instance().IncrementIngestionCount(tenant_id, 503);
+        if (fallback_policy_ == RedisFallbackPolicy::LOCAL_LRU) {
+            return TryInsertLocalLru(composite_key);
+        }
+        return false;
+    }
+
+    redisReply* reply = (redisReply*)redisCommand(
+        redis_ctx_, "SET %s PENDING NX EX %lld", composite_key.c_str(), ttl_seconds);
+
+    if (reply == nullptr || reply->type == REDIS_REPLY_ERROR) {
+        SafeLogger::Instance().LogLine("[REDIS KERNEL] Command error tracking state instance context.");
+        if (reply != nullptr) {
+            freeReplyObject(reply);
+        }
+        MetricsEngine::Instance().IncrementIngestionCount(tenant_id, 503);
+        if (fallback_policy_ == RedisFallbackPolicy::LOCAL_LRU) {
+            return TryInsertLocalLru(composite_key);
+        }
+        return false;
+    }
+
+    bool inserted = false;
+    if (reply->type == REDIS_REPLY_STATUS && reply->str != nullptr && std::strcmp(reply->str, "OK") == 0) {
+        inserted = true;
+    }
+    // REDIS_REPLY_NIL means key already exists -> inserted remains false
+    freeReplyObject(reply);
+    return inserted;
 }
 
 std::optional<std::string> IdempotencyEngine::GetCachedResponse(const std::string& key) {
-    
     (void)key;
     return std::nullopt;
 }
@@ -105,4 +158,14 @@ void IdempotencyEngine::UpdateStatus(const std::string& key, const std::string& 
     if (reply != nullptr) {
         freeReplyObject(reply);
     }
+}
+
+size_t IdempotencyEngine::LocalCacheSize() const {
+    std::lock_guard<std::mutex> lock(engine_mutex_);
+    return lru_map_.size();
+}
+
+void IdempotencyEngine::SetRedisHookForTesting(RedisSetNxExHook hook) {
+    std::lock_guard<std::mutex> lock(engine_mutex_);
+    redis_test_hook_ = std::move(hook);
 }

@@ -5,15 +5,42 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang|MSVC")
-    add_compile_options(/W4 /O2)
+option(ENABLE_ASAN "Enable AddressSanitizer" OFF)
+option(ENABLE_TSAN "Enable ThreadSanitizer" OFF)
+option(ENABLE_UBSAN "Enable UndefinedBehaviorSanitizer" OFF)
+
+if(MSVC)
+    add_compile_options(/W4 $<$<NOT:$<CONFIG:Debug>>:/O2>)
+    if(ENABLE_ASAN)
+        add_compile_options(/fsanitize=address)
+    endif()
+    if(ENABLE_TSAN)
+        message(WARNING "ThreadSanitizer (TSan) is not supported on MSVC.")
+    endif()
+    if(ENABLE_UBSAN)
+        message(WARNING "UndefinedBehaviorSanitizer (UBSan) is not supported on MSVC.")
+    endif()
+elseif(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    add_compile_options(-Wall -Wextra -Wpedantic -O2)
+    if(ENABLE_ASAN)
+        add_compile_options(-fsanitize=address -fno-omit-frame-pointer)
+        add_link_options(-fsanitize=address)
+    endif()
+    if(ENABLE_TSAN)
+        add_compile_options(-fsanitize=thread -fno-omit-frame-pointer)
+        add_link_options(-fsanitize=thread)
+    endif()
+    if(ENABLE_UBSAN)
+        add_compile_options(-fsanitize=undefined -fno-omit-frame-pointer)
+        add_link_options(-fsanitize=undefined)
+    endif()
 endif()
 
 # Find packages provided via vcpkg registry mapping
 find_package(Threads REQUIRED)
 find_package(OpenSSL REQUIRED)
 find_package(hiredis REQUIRED)
-find_package(amqpcpp REQUIRED) 
+find_package(amqpcpp REQUIRED)
 
 include_directories(${CMAKE_CURRENT_SOURCE_DIR}/src)
 
@@ -26,22 +53,71 @@ add_library(gateway_lib STATIC
     src/providers/MockProvider.cpp
     src/gateway/MetricsEngine.cpp
 )
-# Link using verified target name strings [Certain]
-target_link_libraries(gateway_lib PRIVATE 
-    OpenSSL::Crypto 
+target_link_libraries(gateway_lib PUBLIC
+    OpenSSL::Crypto
     Threads::Threads
     hiredis::hiredis
-    amqpcpp         # <-- FIXED: Removed invalid namespace prefix
+    amqpcpp
 )
 
 # Define the runnable application compilation target
 add_executable(notification_engine
     src/main.cpp
 )
-target_link_libraries(notification_engine PRIVATE 
-    gateway_lib 
-    OpenSSL::Crypto 
-    Threads::Threads
-    hiredis::hiredis
-    amqpcpp         # <-- FIXED: Removed invalid namespace prefix
+target_link_libraries(notification_engine PRIVATE
+    gateway_lib
+)
+
+# --- Unit Tests (Google Test) ---
+include(CTest)
+include(FetchContent)
+
+find_package(GTest CONFIG QUIET)
+if(NOT GTest_FOUND)
+    set(gtest_force_shared_crt ON CACHE BOOL "" FORCE)
+    FetchContent_Declare(
+        googletest
+        GIT_REPOSITORY https://github.com/google/googletest.git
+        GIT_TAG v1.14.0
+    )
+    FetchContent_MakeAvailable(googletest)
+endif()
+
+add_executable(engine_tests
+    tests/test_lockfree_deque.cpp
+    tests/test_metrics.cpp
+    tests/test_idempotency.cpp
+    tests/test_rabbit_client.cpp
+)
+target_link_libraries(engine_tests PRIVATE
+    gateway_lib
+    GTest::gtest_main
+)
+include(GoogleTest)
+gtest_discover_tests(engine_tests)
+
+# --- Baseline Benchmarks (Google Benchmark) ---
+find_package(benchmark CONFIG QUIET)
+if(NOT benchmark_FOUND)
+    set(BENCHMARK_ENABLE_TESTING OFF CACHE BOOL "" FORCE)
+    set(BENCHMARK_ENABLE_GTEST_TESTS OFF CACHE BOOL "" FORCE)
+    FetchContent_Declare(
+        googlebenchmark
+        GIT_REPOSITORY https://github.com/google/benchmark.git
+        GIT_TAG v1.8.4
+    )
+    FetchContent_MakeAvailable(googlebenchmark)
+endif()
+
+add_executable(engine_bench
+    bench/bench_lockfree_deque.cpp
+    bench/bench_rate_limiter.cpp
+    bench/bench_idempotency.cpp
+    bench/bench_routing.cpp
+    bench/bench_worker.cpp
+    bench/bench_pipeline_e2e.cpp
+)
+target_link_libraries(engine_bench PRIVATE
+    gateway_lib
+    benchmark::benchmark_main
 )

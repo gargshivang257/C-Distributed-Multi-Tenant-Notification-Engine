@@ -30,7 +30,8 @@ public:
     // Owner Thread: Pops elements from the tail
     std::optional<NotificationPayload> PopBack() {
         size_t t = tail_.load(std::memory_order_relaxed);
-        if (t == 0) return std::nullopt; 
+        size_t h_check = head_.load(std::memory_order_relaxed);
+        if (t <= h_check) return std::nullopt;
 
         t--;
         tail_.store(t, std::memory_order_seq_cst); // Strong barrier to announce intentional pull
@@ -40,14 +41,12 @@ public:
             NotificationPayload payload = ring_buffer_[t % capacity_];
             if (h == t) {
                 // Race condition window with a concurrent stealer targetting the last item
-                if (!head_.compare_exchange_strong(h, h + 1, std::memory_order_seq_cst, std::memory_order_relaxed)) {
-                    // Stealer won the CAS race, roll back the tail increment
-                    tail_.store(t + 1, std::memory_order_relaxed);
+                bool won = head_.compare_exchange_strong(h, h + 1, std::memory_order_seq_cst, std::memory_order_relaxed);
+                tail_.store(t + 1, std::memory_order_relaxed);
+                if (!won) {
+                    // Stealer won the CAS race
                     return std::nullopt;
                 }
-                // Queue reset markers when completely empty
-                tail_.store(0, std::memory_order_relaxed);
-                head_.store(0, std::memory_order_relaxed);
             }
             return payload;
         } else {
