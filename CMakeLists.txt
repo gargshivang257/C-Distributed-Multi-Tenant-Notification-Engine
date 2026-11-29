@@ -39,7 +39,16 @@ endif()
 # Find packages provided via vcpkg registry mapping
 find_package(Threads REQUIRED)
 find_package(OpenSSL REQUIRED)
-find_package(hiredis REQUIRED)
+find_package(hiredis CONFIG QUIET)
+if(NOT hiredis_FOUND)
+    find_path(HIREDIS_INCLUDE_DIR hiredis/hiredis.h REQUIRED)
+    find_library(HIREDIS_LIBRARY hiredis REQUIRED)
+    add_library(hiredis::hiredis UNKNOWN IMPORTED)
+    set_target_properties(hiredis::hiredis PROPERTIES
+        IMPORTED_LOCATION "${HIREDIS_LIBRARY}"
+        INTERFACE_INCLUDE_DIRECTORIES "${HIREDIS_INCLUDE_DIR}"
+    )
+endif()
 find_package(amqpcpp REQUIRED)
 
 include_directories(${CMAKE_CURRENT_SOURCE_DIR}/src)
