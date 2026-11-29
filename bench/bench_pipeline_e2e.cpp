@@ -34,7 +34,7 @@ static void BM_Pipeline_E2E(benchmark::State& state) {
         deque.PushBack(payload);
         auto popped = deque.PopBack();
         if (popped) {
-            std::string route = RoutingAgent::Instance().DetermineOptimalRoute(*popped, 0.142);
+            std::string_view route = RoutingAgent::Instance().DetermineOptimalRoute(*popped, 0.142);
             benchmark::DoNotOptimize(route);
         }
         MetricsEngine::Instance().RecordDeliveryLatency(0.002);

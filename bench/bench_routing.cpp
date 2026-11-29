@@ -12,7 +12,7 @@ static void BM_RoutingAgent_Before(benchmark::State& state) {
 
     size_t i = 0;
     for (auto _ : state) {
-        std::string route = RoutingAgent::Instance().DetermineOptimalRoute(payloads[i & 3], 0.142);
+        std::string_view route = RoutingAgent::Instance().DetermineOptimalRoute(payloads[i & 3], 0.142);
         benchmark::DoNotOptimize(route);
         ++i;
     }

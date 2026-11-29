@@ -33,7 +33,7 @@ public:
         }
         
         
-        local_caches_[target_worker]->PushBack(payload);
+        local_caches_[target_worker]->PushBack(std::move(payload));
     }
 
 private:

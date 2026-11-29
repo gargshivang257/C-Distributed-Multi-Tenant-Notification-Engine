@@ -15,7 +15,7 @@ class MetricsEngine {
 public:
     static constexpr size_t MAX_TENANTS = 1024;
 
-    struct TenantCounters {
+    struct alignas(64) TenantCounters {
         std::atomic<uint64_t> success{0};
         std::atomic<uint64_t> duplicate{0};
         std::atomic<uint64_t> ratelimit{0};
@@ -31,13 +31,13 @@ public:
     void IncrementIngestionCount(const std::string& tenant_id, int status_code) {
         TenantCounters* counters = GetOrCreateTenantCounters(tenant_id);
 
-        if (status_code >= 200 && status_code < 300) {
+        if (status_code >= 200 && status_code < 300) [[likely]] {
             counters->success.fetch_add(1, std::memory_order_relaxed);
         } else if (status_code == 409) {
             counters->duplicate.fetch_add(1, std::memory_order_relaxed);
         } else if (status_code == 429) {
             counters->ratelimit.fetch_add(1, std::memory_order_relaxed);
-        } else if (status_code == 503) {
+        } else if (status_code == 503) [[unlikely]] {
             counters->redis_down.fetch_add(1, std::memory_order_relaxed);
             redis_down_total_.fetch_add(1, std::memory_order_relaxed);
         } else {
@@ -186,7 +186,7 @@ private:
         {
             std::shared_lock<std::shared_mutex> read_lock(tenant_mutex_);
             auto it = tenant_metrics_.find(tenant_id);
-            if (it != tenant_metrics_.end()) {
+            if (it != tenant_metrics_.end()) [[likely]] {
                 return it->second.get();
             }
         }

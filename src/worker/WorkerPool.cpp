@@ -1,12 +1,33 @@
 #include "worker/WorkerPool.hpp"
 #include <iostream>
 #include <chrono>
+#include <charconv>
 #include <mutex>
-#include <sstream>
-#include <cmath>
+#include <string_view>
+#include <utility>
 #include "gateway/Logger.hpp"
-#include "queue/RabbitClient.hpp" 
-#include "agent/RoutingAgent.hpp" 
+#include "queue/RabbitClient.hpp"
+#include "agent/RoutingAgent.hpp"
+
+namespace {
+
+inline void AppendNumber(std::string& dst, size_t value) {
+    char buf[32];
+    auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), value);
+    if (ec == std::errc{}) {
+        dst.append(buf, static_cast<size_t>(ptr - buf));
+    }
+}
+
+inline void AppendSignedNumber(std::string& dst, long long value) {
+    char buf[32];
+    auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), value);
+    if (ec == std::errc{}) {
+        dst.append(buf, static_cast<size_t>(ptr - buf));
+    }
+}
+
+} // namespace 
 
 WorkerPool::WorkerPool(size_t total_threads, RabbitClient& rabbit_client)
     : total_threads_(total_threads), client_(rabbit_client) {
@@ -61,30 +82,37 @@ void WorkerPool::Stop() {
 void WorkerPool::ProcessPayload(const NotificationPayload& payload, size_t worker_id) {
     double mock_current_sms_latency = 0.142;
 
-    std::string dynamic_route = RoutingAgent::Instance().DetermineOptimalRoute(payload, mock_current_sms_latency);
+    std::string_view dynamic_route = RoutingAgent::Instance().DetermineOptimalRoute(payload, mock_current_sms_latency);
 
-    std::stringstream log_builder;
-    log_builder << "[WORKER #" << worker_id << "][" << payload.tenant_id 
-                << "] Routed message: " << payload.message_id 
-                << " via Optimized Channel: -> [" << dynamic_route << "]";
+    thread_local std::string log_buf;
+    log_buf.clear();
+    log_buf.append("[WORKER #");
+    AppendNumber(log_buf, worker_id);
+    log_buf.append("][");
+    log_buf.append(payload.tenant_id);
+    log_buf.append("] Routed message: ");
+    log_buf.append(payload.message_id);
+    log_buf.append(" via Optimized Channel: -> [");
+    log_buf.append(dynamic_route);
+    log_buf.push_back(']');
 
-    SafeLogger::Instance().LogLine(log_builder.str());
+    SafeLogger::Instance().LogLine(log_buf);
 }
 
 void WorkerPool::CriticalWorkerLoop(std::stop_token stop_token, size_t worker_id) {
     while (!stop_token.stop_requested()) {
-        
+
         std::optional<NotificationPayload> payload = local_caches_[worker_id]->PopBack();
 
         if (!payload) {
             auto network_payload = client_.ConsumeMessage("critical-priority");
-            if (network_payload) {
-                payload = *network_payload;
+            if (network_payload) [[likely]] {
+                payload = std::move(*network_payload);
                 payload->enqueued_at = std::chrono::steady_clock::now();
             }
         }
 
-        if (payload) {
+        if (payload) [[likely]] {
             ProcessPayload(*payload, worker_id);
         } else {
             std::unique_lock<std::mutex> lock(pool_mutex_);
@@ -96,31 +124,35 @@ void WorkerPool::CriticalWorkerLoop(std::stop_token stop_token, size_t worker_id
 }
 
 void WorkerPool::DynamicWorkerLoop(std::stop_token stop_token, size_t worker_id) {
-    while (!stop_token.stop_requested()) {
-        std::optional<NotificationPayload> payload = local_caches_[worker_id]->PopBack(); 
+    thread_local std::string steal_log_buf;
 
-        
+    while (!stop_token.stop_requested()) {
+        std::optional<NotificationPayload> payload = local_caches_[worker_id]->PopBack();
+
         if (!payload) {
             auto now = std::chrono::steady_clock::now();
-            bool stole_any = false; 
-            
-            for (size_t victim_id = 0; victim_id < critical_count_; ++victim_id) {
-                std::optional<NotificationPayload> oldest_msg = local_caches_[victim_id]->PeekFront();
-                
-                if (oldest_msg) {
-                    auto delta_t = std::chrono::duration_cast<std::chrono::milliseconds>(now - oldest_msg->enqueued_at).count();
-                    double aged_priority = 1.0 + 10.0 * (1.0 - std::exp(-0.005 * static_cast<double>(delta_t)));
+            bool stole_any = false;
 
-                    if (aged_priority > 1.05) { 
-                        payload = local_caches_[victim_id]->StealFront(); 
-                        
-                        if (payload) { 
-                            std::stringstream steal_log;
-                            steal_log << "[ATOMIC LOCK-FREE SCHEDULER] Dynamic Thread #" << worker_id 
-                                      << " STOLE aged message " << payload->message_id 
-                                      << " (Score: " << aged_priority 
-                                      << " | Latency: " << delta_t << "ms) lock-free from Thread #" << victim_id;
-                            SafeLogger::Instance().LogLine(steal_log.str());
+            for (size_t victim_id = 0; victim_id < critical_count_; ++victim_id) {
+                auto oldest_ts = local_caches_[victim_id]->PeekFrontTimestamp();
+
+                if (oldest_ts) {
+                    auto delta_t = std::chrono::duration_cast<std::chrono::milliseconds>(now - *oldest_ts).count();
+
+                    if (delta_t > 10) [[unlikely]] {
+                        payload = local_caches_[victim_id]->StealFront();
+
+                        if (payload) [[likely]] {
+                            steal_log_buf.clear();
+                            steal_log_buf.append("[ATOMIC LOCK-FREE SCHEDULER] Dynamic Thread #");
+                            AppendNumber(steal_log_buf, worker_id);
+                            steal_log_buf.append(" STOLE aged message ");
+                            steal_log_buf.append(payload->message_id);
+                            steal_log_buf.append(" (Latency: ");
+                            AppendSignedNumber(steal_log_buf, delta_t);
+                            steal_log_buf.append("ms) lock-free from Thread #");
+                            AppendNumber(steal_log_buf, victim_id);
+                            SafeLogger::Instance().LogLine(steal_log_buf);
                             stole_any = true;
                             break;
                         }
@@ -128,7 +160,6 @@ void WorkerPool::DynamicWorkerLoop(std::stop_token stop_token, size_t worker_id)
                 }
             }
 
-            
             if (!stole_any) {
                 payload = std::nullopt;
             }
@@ -136,16 +167,15 @@ void WorkerPool::DynamicWorkerLoop(std::stop_token stop_token, size_t worker_id)
 
         if (!payload) {
             auto network_payload = client_.ConsumeMessage("default-priority");
-            if (network_payload) {
-                payload = *network_payload;
+            if (network_payload) [[likely]] {
+                payload = std::move(*network_payload);
                 payload->enqueued_at = std::chrono::steady_clock::now();
             }
         }
 
-        if (payload) {
+        if (payload) [[likely]] {
             ProcessPayload(*payload, worker_id);
         } else {
-            
             std::unique_lock<std::mutex> lock(pool_mutex_);
             cv_.wait_for(lock, stop_token, std::chrono::milliseconds(10), [this]() {
                 return !running_.load();

@@ -2,18 +2,47 @@
 #define IDEMPOTENCY_ENGINE_HPP
 
 #include "gateway/NotificationPayload.hpp"
-#include <string>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <functional>
+#include <list>
 #include <mutex>
 #include <optional>
-#include <chrono>
-#include <list>
+#include <string>
 #include <unordered_map>
-#include <functional>
 #include <hiredis/hiredis.h>
 
 enum class RedisFallbackPolicy {
     FAIL_CLOSED,
     LOCAL_LRU
+};
+
+class RedisConnectionPool {
+public:
+    static constexpr size_t POOL_SIZE = 8;
+
+    RedisConnectionPool(const std::string& host, int port);
+    ~RedisConnectionPool();
+
+    RedisConnectionPool(const RedisConnectionPool&) = delete;
+    RedisConnectionPool& operator=(const RedisConnectionPool&) = delete;
+
+    // Lock-free CAS acquisition of a pooled redisContext*; returns -1 if none available.
+    int Acquire() noexcept;
+    void Release(int index) noexcept;
+    redisContext* Get(int index) const noexcept { return slots_[index].ctx; }
+    bool HasAnyConnection() const noexcept { return connected_count_ > 0; }
+
+private:
+    struct alignas(64) PooledSlot {
+        redisContext* ctx{nullptr};
+        std::atomic<bool> in_use{false};
+    };
+
+    std::array<PooledSlot, POOL_SIZE> slots_;
+    std::atomic<size_t> next_hint_{0};
+    size_t connected_count_{0};
 };
 
 class IdempotencyEngine {
@@ -25,7 +54,7 @@ public:
                                int redis_port = 6379,
                                RedisFallbackPolicy fallback_policy = RedisFallbackPolicy::FAIL_CLOSED,
                                size_t lru_capacity = DEFAULT_LRU_CAPACITY);
-    ~IdempotencyEngine();
+    ~IdempotencyEngine() = default;
 
     IdempotencyEngine(const IdempotencyEngine&) = delete;
     IdempotencyEngine& operator=(const IdempotencyEngine&) = delete;
@@ -56,8 +85,8 @@ private:
 
     bool TryInsertLocalLru(const std::string& composite_key);
 
-    redisContext* redis_ctx_;
-    mutable std::mutex engine_mutex_;
+    RedisConnectionPool redis_pool_;
+    mutable std::mutex lru_mutex_;
     std::chrono::seconds ttl_;
     RedisFallbackPolicy fallback_policy_;
     size_t lru_capacity_;
