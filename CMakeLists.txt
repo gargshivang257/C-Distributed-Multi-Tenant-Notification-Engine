@@ -50,7 +50,9 @@ add_library(gateway_lib STATIC
     src/gateway/ShardedRateLimiter.cpp
     src/queue/RabbitClient.cpp
     src/worker/WorkerPool.cpp
+    src/worker/DlqManager.cpp
     src/providers/MockProvider.cpp
+    src/providers/CircuitBreaker.cpp
     src/gateway/MetricsEngine.cpp
 )
 target_link_libraries(gateway_lib PUBLIC
@@ -88,6 +90,7 @@ add_executable(engine_tests
     tests/test_metrics.cpp
     tests/test_idempotency.cpp
     tests/test_rabbit_client.cpp
+    tests/test_sprint3.cpp
 )
 target_link_libraries(engine_tests PRIVATE
     gateway_lib

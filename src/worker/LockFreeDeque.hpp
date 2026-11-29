@@ -103,6 +103,16 @@ public:
         return head_.load(std::memory_order_relaxed) >= tail_.load(std::memory_order_relaxed);
     }
 
+    size_t Size() const noexcept {
+        size_t h = head_.load(std::memory_order_acquire);
+        size_t t = tail_.load(std::memory_order_acquire);
+        return (t >= h) ? (t - h) : 0;
+    }
+
+    size_t Capacity() const noexcept {
+        return capacity_;
+    }
+
     std::optional<NotificationPayload> PeekFront() {
         size_t h = head_.load(std::memory_order_acquire);
         size_t t = tail_.load(std::memory_order_acquire);

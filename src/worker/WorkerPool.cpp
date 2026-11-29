@@ -1,13 +1,16 @@
 #include "worker/WorkerPool.hpp"
-#include <iostream>
-#include <chrono>
 #include <charconv>
+#include <chrono>
+#include <iostream>
 #include <mutex>
 #include <string_view>
 #include <utility>
-#include "gateway/Logger.hpp"
-#include "queue/RabbitClient.hpp"
 #include "agent/RoutingAgent.hpp"
+#include "gateway/Logger.hpp"
+#include "gateway/MetricsEngine.hpp"
+#include "providers/MockProvider.hpp"
+#include "queue/RabbitClient.hpp"
+#include "worker/RetryJitter.hpp"
 
 namespace {
 
@@ -27,19 +30,29 @@ inline void AppendSignedNumber(std::string& dst, long long value) {
     }
 }
 
-} // namespace 
+} // namespace
 
-WorkerPool::WorkerPool(size_t total_threads, RabbitClient& rabbit_client)
-    : total_threads_(total_threads), client_(rabbit_client) {
-    
+WorkerPool::WorkerPool(size_t total_threads,
+                       RabbitClient& rabbit_client,
+                       std::shared_ptr<NotificationProvider> provider,
+                       WorkerPoolConfig config)
+    : total_threads_(total_threads == 0 ? 1 : total_threads),
+      client_(rabbit_client),
+      provider_(provider ? std::move(provider) : std::make_shared<MockProvider>(false)),
+      config_(std::move(config)) {
+
     critical_count_ = static_cast<size_t>(static_cast<double>(total_threads_) * 0.70);
     if (critical_count_ == 0) critical_count_ = 1;
     dynamic_count_ = total_threads_ - critical_count_;
 
+    cb_registry_ = std::make_unique<CircuitBreakerRegistry>(config_.circuit_breaker);
+    dlq_manager_ = std::make_unique<DlqManager>(&client_, config_.dlq_fallback_path);
+
     local_caches_.reserve(total_threads_);
     for (size_t i = 0; i < total_threads_; ++i) {
-        
-        local_caches_.push_back(std::make_unique<LockFreeDeque>(1024));
+        auto deque = std::make_unique<LockFreeDeque>(config_.deque_capacity);
+        total_capacity_ += deque->Capacity();
+        local_caches_.push_back(std::move(deque));
     }
 }
 
@@ -48,9 +61,11 @@ WorkerPool::~WorkerPool() {
 }
 
 void WorkerPool::Start() {
-    running_.store(true);
-    workers_.reserve(total_threads_);
+    if (running_.exchange(true)) {
+        return;
+    }
 
+    workers_.reserve(total_threads_);
     size_t worker_id = 0;
 
     for (size_t i = 0; i < critical_count_; ++i) {
@@ -67,6 +82,10 @@ void WorkerPool::Start() {
         worker_id++;
     }
 
+    retry_scheduler_ = std::jthread([this](std::stop_token st) {
+        RetrySchedulerLoop(st);
+    });
+
     std::cout << "[WORKER POOL] Initialized Lock-Free Atomic Work-Stealing Pool. Critical: " << critical_count_
               << " | Dynamic Stealing: " << dynamic_count_ << "\n";
 }
@@ -75,34 +94,182 @@ void WorkerPool::Stop() {
     if (running_.exchange(false)) {
         std::cout << "[WORKER POOL] Signaling all execution loops for defensive teardown...\n";
         cv_.notify_all();
+        retry_cv_.notify_all();
+        if (retry_scheduler_.joinable()) {
+            retry_scheduler_.request_stop();
+            retry_scheduler_.join();
+        }
         workers_.clear();
     }
 }
 
-void WorkerPool::ProcessPayload(const NotificationPayload& payload, size_t worker_id) {
-    double mock_current_sms_latency = 0.142;
+bool WorkerPool::EnqueuePayload(NotificationPayload payload, bool is_critical) {
+    // Backpressure check: shed load if total queue depth exceeds 80% capacity
+    size_t current_depth = total_queue_depth_.load(std::memory_order_relaxed);
+    if (current_depth * 10 > total_capacity_ * 8) [[unlikely]] {
+        MetricsEngine::Instance().IncrementBackpressureDrops(payload.tenant_id);
+        return false;
+    }
 
+    size_t rr = enqueue_rr_.fetch_add(1, std::memory_order_relaxed);
+    size_t target_worker = 0;
+    if (is_critical || dynamic_count_ == 0) {
+        target_worker = rr % critical_count_;
+    } else {
+        target_worker = critical_count_ + (rr % dynamic_count_);
+    }
+
+    std::string tenant_id = payload.tenant_id;
+    if (!local_caches_[target_worker]->PushBack(std::move(payload))) [[unlikely]] {
+        MetricsEngine::Instance().IncrementBackpressureDrops(tenant_id);
+        return false;
+    }
+
+    total_queue_depth_.fetch_add(1, std::memory_order_relaxed);
+    cv_.notify_one();
+    return true;
+}
+
+void WorkerPool::ScheduleRetry(NotificationPayload payload, std::chrono::milliseconds delay) {
+    auto ready_at = std::chrono::steady_clock::now() + delay;
+    {
+        std::lock_guard<std::mutex> lock(retry_mutex_);
+        retry_queue_.push(DelayedRetryItem{ready_at, std::move(payload)});
+    }
+    retry_cv_.notify_one();
+}
+
+std::optional<NotificationPayload> WorkerPool::PopReadyRetry() {
+    if (!has_ready_retries_.load(std::memory_order_acquire)) [[likely]] {
+        return std::nullopt;
+    }
+
+    std::lock_guard<std::mutex> lock(retry_mutex_);
+    if (ready_retry_queue_.empty()) {
+        has_ready_retries_.store(false, std::memory_order_release);
+        return std::nullopt;
+    }
+    NotificationPayload payload = std::move(ready_retry_queue_.front());
+    ready_retry_queue_.pop_front();
+    if (ready_retry_queue_.empty()) {
+        has_ready_retries_.store(false, std::memory_order_release);
+    }
+    return payload;
+}
+
+void WorkerPool::RetrySchedulerLoop(std::stop_token stop_token) {
+    while (!stop_token.stop_requested()) {
+        std::unique_lock<std::mutex> lock(retry_mutex_);
+        if (retry_queue_.empty()) {
+            retry_cv_.wait(lock, stop_token, [this]() {
+                return !retry_queue_.empty() || !running_.load(std::memory_order_relaxed);
+            });
+            if (stop_token.stop_requested()) {
+                break;
+            }
+            continue;
+        }
+
+        auto next_ready = retry_queue_.top().ready_at;
+        auto now = std::chrono::steady_clock::now();
+        if (now < next_ready) {
+            retry_cv_.wait_until(lock, stop_token, next_ready, [this, next_ready]() {
+                return !running_.load(std::memory_order_relaxed) ||
+                       (!retry_queue_.empty() && retry_queue_.top().ready_at < next_ready);
+            });
+            if (stop_token.stop_requested()) {
+                break;
+            }
+            now = std::chrono::steady_clock::now();
+        }
+
+        bool moved_any = false;
+        while (!retry_queue_.empty() && retry_queue_.top().ready_at <= now) {
+            ready_retry_queue_.push_back(std::move(const_cast<DelayedRetryItem&>(retry_queue_.top()).payload));
+            retry_queue_.pop();
+            moved_any = true;
+        }
+
+        if (moved_any) {
+            has_ready_retries_.store(true, std::memory_order_release);
+            lock.unlock();
+            cv_.notify_all();
+        }
+    }
+}
+
+void WorkerPool::ProcessPayload(const NotificationPayload& payload, size_t worker_id) {
+    // [3.8] Poison-pill check before attempting delivery
+    if (payload.retry_count >= config_.max_retries) [[unlikely]] {
+        dlq_manager_->RouteToDeadLetter(
+            payload,
+            ErrorCategory::INVALID_PAYLOAD,
+            "Poison pill detected: retry_count >= MAX_RETRIES");
+        return;
+    }
+
+    constexpr double mock_current_sms_latency = 0.142;
     std::string_view dynamic_route = RoutingAgent::Instance().DetermineOptimalRoute(payload, mock_current_sms_latency);
 
-    thread_local std::string log_buf;
-    log_buf.clear();
-    log_buf.append("[WORKER #");
-    AppendNumber(log_buf, worker_id);
-    log_buf.append("][");
-    log_buf.append(payload.tenant_id);
-    log_buf.append("] Routed message: ");
-    log_buf.append(payload.message_id);
-    log_buf.append(" via Optimized Channel: -> [");
-    log_buf.append(dynamic_route);
-    log_buf.push_back(']');
+    // [3.2] Per-provider/channel circuit breaker guard
+    auto breaker = cb_registry_->GetOrCreate(provider_->Name(), dynamic_route);
+    if (!breaker->AllowRequest()) [[unlikely]] {
+        dlq_manager_->RouteToDeadLetter(
+            payload,
+            ErrorCategory::PROVIDER_DOWN,
+            "Circuit breaker OPEN for route " + std::string(dynamic_route));
+        return;
+    }
 
-    SafeLogger::Instance().LogLine(log_buf);
+    // [3.4] Attempt delivery via NotificationProvider
+    bool delivered = provider_->Send(payload);
+    if (delivered) [[likely]] {
+        breaker->RecordSuccess();
+
+        thread_local std::string log_buf;
+        log_buf.clear();
+        log_buf.append("[WORKER #");
+        AppendNumber(log_buf, worker_id);
+        log_buf.append("][");
+        log_buf.append(payload.tenant_id);
+        log_buf.append("] Routed message: ");
+        log_buf.append(payload.message_id);
+        log_buf.append(" via Optimized Channel: -> [");
+        log_buf.append(dynamic_route);
+        log_buf.push_back(']');
+
+        SafeLogger::Instance().LogLine(log_buf);
+        return;
+    }
+
+    breaker->RecordFailure();
+
+    NotificationPayload retry_payload = payload;
+    retry_payload.retry_count += 1;
+
+    if (retry_payload.retry_count >= config_.max_retries) {
+        dlq_manager_->RouteToDeadLetter(
+            retry_payload,
+            ErrorCategory::TRANSIENT_HTTP_5XX,
+            "Delivery failed and retries exhausted");
+        return;
+    }
+
+    auto delay = RetryJitter::CalculateWait(
+        retry_payload.retry_count, config_.retry_base_ms, config_.retry_max_ms);
+    ScheduleRetry(std::move(retry_payload), delay);
 }
 
 void WorkerPool::CriticalWorkerLoop(std::stop_token stop_token, size_t worker_id) {
     while (!stop_token.stop_requested()) {
-
         std::optional<NotificationPayload> payload = local_caches_[worker_id]->PopBack();
+        if (payload) {
+            total_queue_depth_.fetch_sub(1, std::memory_order_relaxed);
+        }
+
+        if (!payload) {
+            payload = PopReadyRetry();
+        }
 
         if (!payload) {
             auto network_payload = client_.ConsumeMessage("critical-priority");
@@ -117,7 +284,7 @@ void WorkerPool::CriticalWorkerLoop(std::stop_token stop_token, size_t worker_id
         } else {
             std::unique_lock<std::mutex> lock(pool_mutex_);
             cv_.wait_for(lock, stop_token, std::chrono::milliseconds(5), [this]() {
-                return !running_.load();
+                return !running_.load() || has_ready_retries_.load(std::memory_order_acquire);
             });
         }
     }
@@ -128,6 +295,13 @@ void WorkerPool::DynamicWorkerLoop(std::stop_token stop_token, size_t worker_id)
 
     while (!stop_token.stop_requested()) {
         std::optional<NotificationPayload> payload = local_caches_[worker_id]->PopBack();
+        if (payload) {
+            total_queue_depth_.fetch_sub(1, std::memory_order_relaxed);
+        }
+
+        if (!payload) {
+            payload = PopReadyRetry();
+        }
 
         if (!payload) {
             auto now = std::chrono::steady_clock::now();
@@ -143,6 +317,7 @@ void WorkerPool::DynamicWorkerLoop(std::stop_token stop_token, size_t worker_id)
                         payload = local_caches_[victim_id]->StealFront();
 
                         if (payload) [[likely]] {
+                            total_queue_depth_.fetch_sub(1, std::memory_order_relaxed);
                             steal_log_buf.clear();
                             steal_log_buf.append("[ATOMIC LOCK-FREE SCHEDULER] Dynamic Thread #");
                             AppendNumber(steal_log_buf, worker_id);
@@ -178,7 +353,7 @@ void WorkerPool::DynamicWorkerLoop(std::stop_token stop_token, size_t worker_id)
         } else {
             std::unique_lock<std::mutex> lock(pool_mutex_);
             cv_.wait_for(lock, stop_token, std::chrono::milliseconds(10), [this]() {
-                return !running_.load();
+                return !running_.load() || has_ready_retries_.load(std::memory_order_acquire);
             });
         }
     }

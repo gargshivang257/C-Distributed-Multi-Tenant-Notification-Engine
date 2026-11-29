@@ -1,58 +1,109 @@
 #ifndef WORKER_POOL_HPP
 #define WORKER_POOL_HPP
 
-#include <vector>
-#include <thread>
-#include <mutex>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
-#include <optional>
-#include <string>
+#include <cstddef>
+#include <cstdint>
+#include <deque>
 #include <memory>
+#include <mutex>
+#include <optional>
+#include <queue>
+#include <string>
+#include <thread>
+#include <vector>
 
 #include "gateway/NotificationPayload.hpp"
-#include "worker/LockFreeDeque.hpp" 
+#include "providers/CircuitBreaker.hpp"
+#include "providers/NotificationProvider.hpp"
+#include "worker/DlqManager.hpp"
+#include "worker/LockFreeDeque.hpp"
 
 class RabbitClient;
 
+struct WorkerPoolConfig {
+    int32_t max_retries{3};
+    double retry_base_ms{10.0};
+    double retry_max_ms{250.0};
+    CircuitBreakerConfig circuit_breaker{};
+    std::string dlq_fallback_path{};
+    size_t deque_capacity{1024};
+};
+
 class WorkerPool {
 public:
-    WorkerPool(size_t total_threads, RabbitClient& rabbit_client);
+    static constexpr int32_t MAX_RETRIES = 3;
+
+    WorkerPool(size_t total_threads,
+               RabbitClient& rabbit_client,
+               std::shared_ptr<NotificationProvider> provider = nullptr,
+               WorkerPoolConfig config = {});
     ~WorkerPool();
 
     void Start();
     void Stop();
 
-    
-    void InjectDirectTestPayload(NotificationPayload payload, bool is_critical) {
-        size_t target_worker = 0;
-        if (is_critical) {
-            target_worker = rand() % critical_count_;
-        } else {
-            target_worker = critical_count_ + (rand() % dynamic_count_);
-        }
-        
-        
-        local_caches_[target_worker]->PushBack(std::move(payload));
+    bool EnqueuePayload(NotificationPayload payload, bool is_critical);
+
+    bool InjectDirectTestPayload(NotificationPayload payload, bool is_critical) {
+        return EnqueuePayload(std::move(payload), is_critical);
     }
 
+    DlqManager& GetDlqManager() { return *dlq_manager_; }
+    CircuitBreakerRegistry& GetCircuitBreakerRegistry() { return *cb_registry_; }
+    size_t GetTotalQueueDepth() const noexcept {
+        return total_queue_depth_.load(std::memory_order_relaxed);
+    }
+    size_t GetTotalCapacity() const noexcept { return total_capacity_; }
+
 private:
+    struct DelayedRetryItem {
+        std::chrono::steady_clock::time_point ready_at;
+        NotificationPayload payload;
+
+        bool operator>(const DelayedRetryItem& other) const noexcept {
+            return ready_at > other.ready_at;
+        }
+    };
+
     void CriticalWorkerLoop(std::stop_token stop_token, size_t worker_id);
     void DynamicWorkerLoop(std::stop_token stop_token, size_t worker_id);
+    void RetrySchedulerLoop(std::stop_token stop_token);
     void ProcessPayload(const NotificationPayload& payload, size_t worker_id);
+    void ScheduleRetry(NotificationPayload payload, std::chrono::milliseconds delay);
+    std::optional<NotificationPayload> PopReadyRetry();
 
     size_t total_threads_;
     size_t critical_count_;
     size_t dynamic_count_;
+    size_t total_capacity_{0};
     RabbitClient& client_;
+    std::shared_ptr<NotificationProvider> provider_;
+    WorkerPoolConfig config_;
+
+    std::unique_ptr<CircuitBreakerRegistry> cb_registry_;
+    std::unique_ptr<DlqManager> dlq_manager_;
 
     std::atomic<bool> running_{false};
-    std::vector<std::jthread> workers_; 
+    std::atomic<size_t> total_queue_depth_{0};
+    std::atomic<size_t> enqueue_rr_{0};
+
+    std::vector<std::jthread> workers_;
+    std::jthread retry_scheduler_;
     std::mutex pool_mutex_;
     std::condition_variable_any cv_;
 
-    
+    std::mutex retry_mutex_;
+    std::condition_variable_any retry_cv_;
+    std::priority_queue<DelayedRetryItem,
+                        std::vector<DelayedRetryItem>,
+                        std::greater<DelayedRetryItem>> retry_queue_;
+    std::deque<NotificationPayload> ready_retry_queue_;
+    std::atomic<bool> has_ready_retries_{false};
+
     std::vector<std::unique_ptr<LockFreeDeque>> local_caches_;
 };
 
-#endif 
+#endif

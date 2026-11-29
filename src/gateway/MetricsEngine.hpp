@@ -21,6 +21,19 @@ public:
         std::atomic<uint64_t> ratelimit{0};
         std::atomic<uint64_t> failure{0};
         std::atomic<uint64_t> redis_down{0};
+        std::atomic<uint64_t> backpressure_drops{0};
+    };
+
+    struct CircuitBreakerMetric {
+        std::string provider;
+        std::string channel;
+        std::atomic<int> state{0};
+    };
+
+    struct DlqMetric {
+        std::string tenant;
+        std::string error_category;
+        std::atomic<uint64_t> count{0};
     };
 
     static MetricsEngine& Instance() {
@@ -51,6 +64,86 @@ public:
             counters->redis_down.fetch_add(1, std::memory_order_relaxed);
         }
         redis_down_total_.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    void IncrementBackpressureDrops(const std::string& tenant_id) {
+        TenantCounters* counters = GetOrCreateTenantCounters(tenant_id);
+        counters->backpressure_drops.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    uint64_t GetBackpressureDrops(const std::string& tenant_id) const {
+        std::shared_lock<std::shared_mutex> lock(tenant_mutex_);
+        auto it = tenant_metrics_.find(tenant_id);
+        if (it == tenant_metrics_.end()) {
+            return 0;
+        }
+        return it->second->backpressure_drops.load(std::memory_order_relaxed);
+    }
+
+    void SetCircuitBreakerState(const std::string& provider, const std::string& channel, int state) {
+        std::string key = provider + "|" + channel;
+        {
+            std::shared_lock<std::shared_mutex> read_lock(cb_mutex_);
+            auto it = circuit_breaker_states_.find(key);
+            if (it != circuit_breaker_states_.end()) [[likely]] {
+                it->second->state.store(state, std::memory_order_relaxed);
+                return;
+            }
+        }
+        std::unique_lock<std::shared_mutex> write_lock(cb_mutex_);
+        auto it = circuit_breaker_states_.find(key);
+        if (it != circuit_breaker_states_.end()) {
+            it->second->state.store(state, std::memory_order_relaxed);
+            return;
+        }
+        auto metric = std::make_unique<CircuitBreakerMetric>();
+        metric->provider = provider;
+        metric->channel = channel;
+        metric->state.store(state, std::memory_order_relaxed);
+        circuit_breaker_states_.emplace(std::move(key), std::move(metric));
+    }
+
+    int GetCircuitBreakerState(const std::string& provider, const std::string& channel) const {
+        std::string key = provider + "|" + channel;
+        std::shared_lock<std::shared_mutex> lock(cb_mutex_);
+        auto it = circuit_breaker_states_.find(key);
+        if (it == circuit_breaker_states_.end()) {
+            return 0;
+        }
+        return it->second->state.load(std::memory_order_relaxed);
+    }
+
+    void IncrementDlqCount(const std::string& tenant_id, const std::string& error_category) {
+        std::string key = tenant_id + "|" + error_category;
+        {
+            std::shared_lock<std::shared_mutex> read_lock(dlq_mutex_);
+            auto it = dlq_metrics_.find(key);
+            if (it != dlq_metrics_.end()) [[likely]] {
+                it->second->count.fetch_add(1, std::memory_order_relaxed);
+                return;
+            }
+        }
+        std::unique_lock<std::shared_mutex> write_lock(dlq_mutex_);
+        auto it = dlq_metrics_.find(key);
+        if (it != dlq_metrics_.end()) {
+            it->second->count.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        auto metric = std::make_unique<DlqMetric>();
+        metric->tenant = tenant_id;
+        metric->error_category = error_category;
+        metric->count.store(1, std::memory_order_relaxed);
+        dlq_metrics_.emplace(std::move(key), std::move(metric));
+    }
+
+    uint64_t GetDlqCount(const std::string& tenant_id, const std::string& error_category) const {
+        std::string key = tenant_id + "|" + error_category;
+        std::shared_lock<std::shared_mutex> lock(dlq_mutex_);
+        auto it = dlq_metrics_.find(key);
+        if (it == dlq_metrics_.end()) {
+            return 0;
+        }
+        return it->second->count.load(std::memory_order_relaxed);
     }
 
     void UpdateQueueDepth(int64_t current_depth) {
@@ -103,13 +196,24 @@ public:
     }
 
     void ResetForTesting() {
-        std::unique_lock<std::shared_mutex> lock(tenant_mutex_);
-        tenant_metrics_.clear();
-        overflow_counters_.success.store(0, std::memory_order_relaxed);
-        overflow_counters_.duplicate.store(0, std::memory_order_relaxed);
-        overflow_counters_.ratelimit.store(0, std::memory_order_relaxed);
-        overflow_counters_.failure.store(0, std::memory_order_relaxed);
-        overflow_counters_.redis_down.store(0, std::memory_order_relaxed);
+        {
+            std::unique_lock<std::shared_mutex> lock(tenant_mutex_);
+            tenant_metrics_.clear();
+            overflow_counters_.success.store(0, std::memory_order_relaxed);
+            overflow_counters_.duplicate.store(0, std::memory_order_relaxed);
+            overflow_counters_.ratelimit.store(0, std::memory_order_relaxed);
+            overflow_counters_.failure.store(0, std::memory_order_relaxed);
+            overflow_counters_.redis_down.store(0, std::memory_order_relaxed);
+            overflow_counters_.backpressure_drops.store(0, std::memory_order_relaxed);
+        }
+        {
+            std::unique_lock<std::shared_mutex> lock(cb_mutex_);
+            circuit_breaker_states_.clear();
+        }
+        {
+            std::unique_lock<std::shared_mutex> lock(dlq_mutex_);
+            dlq_metrics_.clear();
+        }
         queue_depth_current_.store(0, std::memory_order_relaxed);
         total_latency_accumulated_.store(0.0, std::memory_order_relaxed);
         latency_sample_count_.store(0, std::memory_order_relaxed);
@@ -162,18 +266,49 @@ public:
         ss << "# HELP notification_ingestion_rate_total Cumulative count of notification events processed.\n"
            << "# TYPE notification_ingestion_rate_total counter\n";
 
-        std::shared_lock<std::shared_mutex> lock(tenant_mutex_);
-        for (const auto& [tenant, counters] : tenant_metrics_) {
-            ss << "notification_ingestion_rate_total{tenant=\"" << tenant << "\",status=\"200\"} "
-               << counters->success.load(std::memory_order_relaxed) << "\n";
-            ss << "notification_ingestion_rate_total{tenant=\"" << tenant << "\",status=\"409\"} "
-               << counters->duplicate.load(std::memory_order_relaxed) << "\n";
-            ss << "notification_ingestion_rate_total{tenant=\"" << tenant << "\",status=\"429\"} "
-               << counters->ratelimit.load(std::memory_order_relaxed) << "\n";
-            ss << "notification_ingestion_rate_total{tenant=\"" << tenant << "\",status=\"503\"} "
-               << counters->redis_down.load(std::memory_order_relaxed) << "\n";
-            ss << "notification_ingestion_rate_total{tenant=\"" << tenant << "\",status=\"500\"} "
-               << counters->failure.load(std::memory_order_relaxed) << "\n";
+        {
+            std::shared_lock<std::shared_mutex> lock(tenant_mutex_);
+            for (const auto& [tenant, counters] : tenant_metrics_) {
+                ss << "notification_ingestion_rate_total{tenant=\"" << tenant << "\",status=\"200\"} "
+                   << counters->success.load(std::memory_order_relaxed) << "\n";
+                ss << "notification_ingestion_rate_total{tenant=\"" << tenant << "\",status=\"409\"} "
+                   << counters->duplicate.load(std::memory_order_relaxed) << "\n";
+                ss << "notification_ingestion_rate_total{tenant=\"" << tenant << "\",status=\"429\"} "
+                   << counters->ratelimit.load(std::memory_order_relaxed) << "\n";
+                ss << "notification_ingestion_rate_total{tenant=\"" << tenant << "\",status=\"503\"} "
+                   << counters->redis_down.load(std::memory_order_relaxed) << "\n";
+                ss << "notification_ingestion_rate_total{tenant=\"" << tenant << "\",status=\"500\"} "
+                   << counters->failure.load(std::memory_order_relaxed) << "\n";
+            }
+
+            ss << "\n# HELP backpressure_drops_total Total payloads shed due to worker queue backpressure.\n"
+               << "# TYPE backpressure_drops_total counter\n";
+            for (const auto& [tenant, counters] : tenant_metrics_) {
+                ss << "backpressure_drops_total{tenant=\"" << tenant << "\"} "
+                   << counters->backpressure_drops.load(std::memory_order_relaxed) << "\n";
+            }
+        }
+
+        {
+            std::shared_lock<std::shared_mutex> lock(cb_mutex_);
+            ss << "\n# HELP circuit_breaker_state Current circuit breaker state (0=CLOSED, 1=OPEN, 2=HALF_OPEN).\n"
+               << "# TYPE circuit_breaker_state gauge\n";
+            for (const auto& [key, metric] : circuit_breaker_states_) {
+                ss << "circuit_breaker_state{provider=\"" << metric->provider
+                   << "\",channel=\"" << metric->channel << "\"} "
+                   << metric->state.load(std::memory_order_relaxed) << "\n";
+            }
+        }
+
+        {
+            std::shared_lock<std::shared_mutex> lock(dlq_mutex_);
+            ss << "\n# HELP dlq_messages_total Total messages routed to the dead-letter queue.\n"
+               << "# TYPE dlq_messages_total counter\n";
+            for (const auto& [key, metric] : dlq_metrics_) {
+                ss << "dlq_messages_total{tenant=\"" << metric->tenant
+                   << "\",error_category=\"" << metric->error_category << "\"} "
+                   << metric->count.load(std::memory_order_relaxed) << "\n";
+            }
         }
 
         return ss.str();
@@ -206,6 +341,12 @@ private:
     mutable std::shared_mutex tenant_mutex_;
     std::unordered_map<std::string, std::unique_ptr<TenantCounters>> tenant_metrics_;
     TenantCounters overflow_counters_;
+
+    mutable std::shared_mutex cb_mutex_;
+    std::unordered_map<std::string, std::unique_ptr<CircuitBreakerMetric>> circuit_breaker_states_;
+
+    mutable std::shared_mutex dlq_mutex_;
+    std::unordered_map<std::string, std::unique_ptr<DlqMetric>> dlq_metrics_;
 
     std::atomic<int64_t> queue_depth_current_{0};
     std::atomic<double> total_latency_accumulated_{0.0};
