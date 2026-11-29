@@ -1,143 +1,108 @@
-# C++ Distributed Multi-Tenant Notification Engine
+# C++20 Distributed Multi-Tenant Notification Engine
 
-A high-performance, low-latency notification gateway and concurrent thread scheduler built from scratch in modern **ISO C++20**. This engine optimized multi-tenant message distribution by stripping out traditional kernel-level synchronization locks and replacing them with atomic, lock-free work-stealing collections operating directly across CPU cache lines.
+[![CI](https://github.com/gargshivang257/C-Distributed-Multi-Tenant-Notification-Engine/actions/workflows/ci.yml/badge.svg)](https://github.com/gargshivang257/C-Distributed-Multi-Tenant-Notification-Engine/actions/workflows/ci.yml)
+![C++20](https://img.shields.io/badge/C%2B%2B-20-blue.svg)
+![License](https://img.shields.io/badge/license-MIT-green.svg)
+
+A high-throughput, fault-tolerant C++20 notification delivery engine built for multi-tenant workloads. Engineered with lock-free work-stealing queues, zero-allocation hot paths, sharded Redis idempotency, per-tenant noisy-neighbor isolation, circuit breakers, and Prometheus observability—verified across 23 unit/stress suites under **ASan, TSan, and UBSan**.
 
 ---
 
-## Technical Architecture Overview
+## Architecture
 
-The system decouples high-frequency network ingestion from asynchronous execution tiers through a multi-stage pipeline:
-
-```text
-       [ HIGH-FREQUENCY TRAFFIC INGESTION ]
-                        │
-                        ▼
-       ┌─────────────────────────────────┐
-       │     Idempotency Engine          │ <- SHA-256 Memory-Mapped Duplication Filter
-       └─────────────────────────────────┘
-                        │
-                        ▼
-       ┌─────────────────────────────────┐
-       │     Sharded Rate Limiter        │ <- Token-Bucket Multi-Tenant Boundary
-       └─────────────────────────────────┘
-                        │
-                        ▼
-          [ LOCK-FREE DEQUE ROUTER ]
-          Distributed Tasks Placement
-         ┌──────────────┴──────────────┐
-         ▼                             ▼
-┌──────────────────┐          ┌──────────────────┐
-│  Worker Array 0  │          │  Worker Array 1  │ <- In-Memory Cache Lines (Fixed Cap 1024)
-└────────┬─────────┘          └────────┬─────────┘
-         │                             │   ▲
-         ▼ (Local PopBack)             │   │ (Lock-Free StealFront CAS)
-  [CRITICAL EXECUTION]                 └───┼──────────────────┐
-                                           │                  │
-                                   ┌───────┴──────────┐┌──────┴───────────┐
-                                   │ Dynamic Worker 7 ││ Dynamic Worker 8 │
-                                   └──────────────────┘└──────────────────┘
-                                      [ ATOMIC MATHEMATICAL STEALING POOL ]
-                                      
+```mermaid
+flowchart LR
+    A[Incoming Notification] --> B[Per-Tenant Rate Limiter<br/>alignas64 Token Buckets + Global Ceiling]
+    B -->|Throttled| X1[Drop / 429]
+    B -->|Allowed| C[Idempotency Engine<br/>SHA-256 + 8-Conn Redis Pool + LRU Fallback]
+    C -->|Duplicate| X2[Deduplicated]
+    C -->|Unique| D[Routing Agent<br/>Zero-Copy string_view]
+    D --> E{Queue Depth < 80%?}
+    E -->|No| X3[Backpressure Shedding<br/>backpressure_drops_total]
+    E -->|Yes| F[Lock-Free Work-Stealing Deques<br/>alignas64 Ring Buffers]
+    F --> G[Worker Pool]
+    G --> H{Poison Pill?<br/>retry_count >= max}
+    H -->|Yes| DLQ[DLQ Manager<br/>DlqSanitizer + RabbitMQ / File Fallback]
+    H -->|No| CB[Circuit Breaker<br/>CLOSED / OPEN / HALF_OPEN]
+    CB -->|OPEN| DLQ
+    CB -->|CLOSED / HALF_OPEN| P[Provider Adapter<br/>Send]
+    P -->|Transient Failure| R[Non-Blocking Retry Scheduler<br/>Exponential Jittered Backoff]
+    R --> F
+    P -->|Retries Exhausted| DLQ
+    G -.-> M[MetricsEngine & TelemetryServer<br/>Prometheus /metrics]
 ```
 
-Idempotency Layer: Evaluates incoming notification payloads using a non-blocking SHA-256 memory-mapped bit-shifting hashing mechanism to isolate historical tracking keys and seamlessly reject duplicate requests.
+---
 
-Sharded Rate Limiter: Enforces multi-tenant throughput boundaries via an optimized, thread-isolated token-bucket configuration that prevents cross-tenant performance degradation without relying on heavy global locks.
+## Core Engineering Highlights
 
-Lock-Free Concurrency Array: Allocates discrete memory slices to execution nodes via single-producer multi-consumer ring buffers.
-
-Mathematical Scheduling Framework: Idle dynamic threads monitor sibling workloads and apply exponential starvation formulas to execute cross-thread task steals via atomic primitives.
+* **Lock-Free & Cache-Friendly Concurrency:** Power-of-two ring-buffer `LockFreeDeque` with `alignas(64)` cache-line padding separating `head_`, `tail_`, and read-only metadata to eliminate false sharing across worker threads.
+* **Zero-Allocation Hot Paths:** `thread_local` OpenSSL `EVP_MD_CTX` reuse, compile-time LUT hex encoding, `std::string_view` case-insensitive routing, fixed-point `int64_t` millitoken atomics, and `thread_local` log buffers.
+* **Distributed Idempotency:** Atomic Redis `SET NX EX` backed by an 8-connection lock-free `RedisConnectionPool`, with automatic fallback to a bounded local LRU cache if Redis is unreachable.
+* **Multi-Tenant Isolation:** Dedicated per-tenant `alignas(64)` token buckets (`std::shared_mutex` map) paired with a global system ceiling so a noisy tenant cannot starve others.
+* **Fault Tolerance & Graceful Shutdown:** Per-(provider, channel) `CircuitBreaker`, poison-pill detection, non-blocking delayed retry scheduler with jittered backoff, sanitized `DlqManager` (RabbitMQ + append-only fallback), 80% queue-depth backpressure shedding, and `SIGINT`/`SIGTERM` in-flight draining.
+* **Hardened Observability:** Prometheus `/metrics` endpoint with `select()`-based non-blocking accept loops, 5s `SO_RCVTIMEO`/`SO_SNDTIMEO` socket timeouts, and strict path validation.
 
 ---
 
-## Core Engineering Deep-Dives
+## Benchmarks (Before vs. After Optimization)
 
-1. Lock-Free Dual-Index Circular Ring Buffers
+Measured with **Google Benchmark** (`Release` build, 5 repetitions, median latency reported) on a 12-core x86_64 host with local Redis (`127.0.0.1:6379`). Raw exports are committed in [`before.json`](before.json) and [`after.json`](after.json).
 
-To minimize thread dispatch latency, traditional mutex locks were replaced with a custom single-producer multi-consumer queue governed by atomic head and tail pointers:
-
-Cache Locality Optimization: The critical worker node that owns the queue invokes PopBack() locally using relaxed memory ordering (std::memory_order_relaxed) to access its own tail.
-
-CAS Collision Prevention: External dynamic stealer threads target the opposite end via StealFront(). Memory sequencing is managed using explicit sequential consistency (std::memory_order_seq_cst) to protect index modification through a Compare-And-Swap (CAS) loop:
-
-head_.compare_exchange_strong(h, h + 1, std::memory_order_seq_cst, std::memory_order_relaxed)
-
-2. Mathematical Priority Aging Scheduler
-
-To eliminate low-priority message starvation during periods of sustained heavy traffic, the core engine runtime evaluates backlogged tasks using an exponential decay model:
-
-$$P_{\text{dynamic}} = P_{\text{base}} + \alpha \cdot (1 - e^{-\lambda \cdot \Delta t})$$
-
-$P_{\text{base}} = 1.0$ (Baseline notification importance assignment).
-$\alpha = 10.0$ (Priority acceleration threshold ceiling metric).
-$\lambda = 0.005$ (Geometric age curve decay coefficient).
-
-When a standard task waits in memory, its priority score dynamically scales upward. Once $P_{\text{dynamic}} > 1.05$, dynamic threads break their condition variable sleep states, short-circuit network boundaries, and execute a lock-free steal block straight from the busy thread's ring buffer.
-
-3. Asynchronous Prometheus Telemetry Exporter
-
-System telemetry (ingestion rates, latencies, and error codes) is updated without performance degradation using atomic arrays running relaxed operations (std::memory_order_relaxed).
-
-Observability metrics are exposed through a custom network socket layer built entirely from scratch using native system sockets. Listening on port 8080, the background daemon outputs metrics conforming to the standard OpenTelemetry plaintext exposition format:
-
-# HELP notification_ingestion_rate_total Cumulative count of notification events processed.
-# TYPE notification_ingestion_rate_total counter
-notification_ingestion_rate_total{tenant="tenant-alpha",status="200"} 1
-notification_ingestion_rate_total{tenant="tenant-alpha",status="409"} 37
-notification_ingestion_rate_total{tenant="tenant-alpha",status="429"} 2
+| Benchmark | Before (`before.json`) | After (`after.json`) | Speedup | Latency Reduction |
+| :--- | :---: | :---: | :---: | :---: |
+| **`BM_Pipeline_E2E`** | 11,182 ns | **769 ns** | **14.5×** | -93.1% |
+| **`BM_SHA256_HexEncode`** | 10,270 ns | **469 ns** | **21.9×** | -95.4% |
+| **`BM_TryInsert_Serialized` (4 Threads)** | 176 ns | **19.3 ns** | **9.1×** | -89.0% |
+| **`BM_TryInsert_Serialized` (1 Thread)** | 179 ns | **50.1 ns** | **3.6×** | -72.0% |
+| **`BM_RoutingAgent`** | 270 ns | **112 ns** | **2.4×** | -58.5% |
+| **`BM_LogStringstream`** | 1,270 ns | **872 ns** | **1.5×** | -31.3% |
+| **`BM_RateLimiter_MultiTenant` (8 Threads)** | 15.7 ns | **12.1 ns** | **1.3×** | -22.9% |
+| **`BM_StealContention` (4 Threads)** | 29.0 ns | **24.0 ns** | **1.2×** | -17.2% |
+| **`BM_PushPopModulo`** | 114 ns | **105 ns** | **1.1×** | -7.9% |
 
 ---
 
-## Project Structure
+## Build & Test
 
-multi-tenant-notification-engine/
-├── src/
-│   ├── agent/       # Functional Context Routing Rules
-│   ├── gateway/     # Rate Limiter, Deduplication, Telemetry HTTP Server
-│   ├── queue/       # AMQP Client Simulation Interface
-│   ├── worker/      # Lock-Free Ring Buffer, Work-Stealing Pool Logic
-│   └── main.cpp     # Orchestration Runtime Entry Point
-├── CMakeLists.txt   # Unified build configuration system
-├── CMakePresets.json# Unified compilation preset parameters
-└── README.md        # Architecture Whitepaper Documentation
+### Linux (Ubuntu / Debian)
+```bash
+sudo apt-get update
+sudo apt-get install -y build-essential cmake ninja-build libssl-dev libhiredis-dev
 
----
+# Configure & build
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build --target engine_tests notification_engine --parallel
 
-## Build and Execution Guidelines
+# Run all 23 unit & stress tests
+ctest --test-dir build --output-on-failure
+```
 
-Pre-requisites
-CMake Version $\ge 3.20$
-MSVC v143 or GCC Compiler Toolchain supporting C++20 standard
-Local Redis instance configured on default port 637
-9OpenSSL Win64 toolkit dependencies
+### Windows (MSVC + vcpkg)
+```cmd
+cmake -B build ^
+  -DOPENSSL_ROOT_DIR="C:/Program Files/OpenSSL-Win64" ^
+  -DCMAKE_TOOLCHAIN_FILE="<path-to-vcpkg>/scripts/buildsystems/vcpkg.cmake"
 
----
-
-## Compilation Pipeline
-
-From your project directory root, execute the specific build orchestration configuration:
-
-:: 1. Clear out previous build tracks if necessary
-rmdir /s /q build
-
-:: 2. Configure the project toolchain paths natively
-cmake -B build -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DOPENSSL_ROOT_DIR="C:/Program Files/OpenSSL-Win64" -DCMAKE_TOOLCHAIN_FILE="C:/Users/Shivang Garg/Desktop/vcpkg/scripts/buildsystems/vcpkg.cmake"
-
-:: 3. Build the optimized Release target configuration
 cmake --build build --config Release
+ctest --test-dir build -C Release --output-on-failure
+```
+
+### Reproducing Benchmarks
+```bash
+./build/Release/engine_bench \
+  --benchmark_out=after.json \
+  --benchmark_out_format=json \
+  --benchmark_repetitions=5 \
+  --benchmark_report_aggregates_only=true
+```
 
 ---
 
-## Run the Application Runtime
+## Continuous Integration & Sanitizers
 
-Make sure your local Redis instance is running (redis-server), then launch the engine:
-
-build\Release\notification_engine.exe
-
----
-
-## Scraping the Telemetry Port
-
-While the simulator loop runs, verify the OpenTelemetry pipeline via terminal curl or a standard web browser:
-
-curl http://localhost:8080/metrics
+Every push to `main` runs a 5-job GitHub Actions matrix on `ubuntu-latest` with a live `redis:7` service container:
+* **Build & Test:** `Release` and `Debug` builds (`23/23` Google Test cases passing).
+* **AddressSanitizer (`-DENABLE_ASAN=ON`):** Memory safety & leak detection (`detect_leaks=1`).
+* **ThreadSanitizer (`-DENABLE_TSAN=ON`):** Data-race and deadlock verification on lock-free deques and worker pools.
+* **UndefinedBehaviorSanitizer (`-DENABLE_UBSAN=ON`):** Strict UB verification.
