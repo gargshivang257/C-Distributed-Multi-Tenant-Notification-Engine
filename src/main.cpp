@@ -12,8 +12,20 @@
 #include <vector>
 #include <thread>
 #include <chrono>
+#include <csignal>
+
+namespace {
+volatile std::sig_atomic_t g_shutdown_requested = 0;
+
+void SignalHandler(int /*signal*/) {
+    g_shutdown_requested = 1;
+}
+} // namespace
 
 int main() {
+    std::signal(SIGINT, SignalHandler);
+    std::signal(SIGTERM, SignalHandler);
+
     SafeLogger::Instance().LogLine("=== STARTING MULTI-TENANT NOTIFICATION ENGINE CORE RUNTIME ===\n");
 
     
@@ -138,12 +150,13 @@ int main() {
 
     
     SafeLogger::Instance().LogLine("\n[PROMETHEUS TELEMETRY] HTTP Exporter live on http://localhost:8080/metrics");
-    SafeLogger::Instance().LogLine("[PROMETHEUS TELEMETRY] Press ENTER in this console to flush metrics and terminate runtime...");
-    std::cin.get(); 
+    SafeLogger::Instance().LogLine("[PROMETHEUS TELEMETRY] Press Ctrl+C (SIGINT/SIGTERM) to gracefully drain and terminate runtime...");
+    while (!g_shutdown_requested) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
 
-    
-    SafeLogger::Instance().LogLine("\n[TEARDOWN] Flushing memory pools and tearing down network interfaces...");
-    worker_pool.Stop();
+    SafeLogger::Instance().LogLine("\n[TEARDOWN] Gracefully draining in-flight messages and tearing down network interfaces...");
+    worker_pool.GracefulShutdown(std::chrono::seconds(5));
     TelemetryServer::Instance().Stop();
 
     SafeLogger::Instance().LogLine("=== CORE ENGINE RUNTIME TEST EXECUTION SUCCESSFUL ===");

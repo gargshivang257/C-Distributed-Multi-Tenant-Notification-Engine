@@ -1,11 +1,13 @@
 #ifndef SHARDED_RATE_LIMITER_HPP
 #define SHARDED_RATE_LIMITER_HPP
 
-#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <memory>
+#include <shared_mutex>
 #include <string>
+#include <unordered_map>
 
 class ShardedRateLimiter {
 public:
@@ -17,22 +19,31 @@ public:
 
     bool AllowRequest(const std::string& tenant_id);
 
+    void SetTenantQuota(const std::string& tenant_id, double tps, double burst);
+    void SetDefaultQuota(double tps, double burst);
+
 private:
     static constexpr int64_t MILLI_SCALE = 1000;
 
     struct alignas(64) LimiterBucket {
         std::atomic<int64_t> millitokens{0};
         std::atomic<uint64_t> last_refill_time{0};
+        std::atomic<double> tps{0.0};
+        std::atomic<int64_t> max_burst_milli{MILLI_SCALE};
     };
 
-    static constexpr size_t SHARD_COUNT = 32;
-    std::array<LimiterBucket, SHARD_COUNT> shards_;
+    LimiterBucket* GetOrCreateBucket(const std::string& tenant_id);
+    bool TryConsume(LimiterBucket& bucket, uint64_t now);
+    static uint64_t GetCurrentTimeMillis();
 
-    double shard_tps_;
-    int64_t max_burst_milli_;
+    LimiterBucket global_bucket_;
+    std::atomic<double> default_tps_{100.0};
+    std::atomic<int64_t> default_burst_milli_{100 * MILLI_SCALE};
 
-    size_t GetShardIndex(const std::string& tenant_id) const;
-    uint64_t GetCurrentTimeMillis() const;
+    mutable std::shared_mutex map_mutex_;
+    std::unordered_map<std::string, std::unique_ptr<LimiterBucket>> tenant_buckets_;
 };
 
-#endif 
+using PerTenantRateLimiter = ShardedRateLimiter;
+
+#endif

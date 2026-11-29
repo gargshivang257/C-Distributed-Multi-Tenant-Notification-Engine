@@ -91,6 +91,7 @@ add_executable(engine_tests
     tests/test_idempotency.cpp
     tests/test_rabbit_client.cpp
     tests/test_sprint3.cpp
+    tests/test_sprint4.cpp
 )
 target_link_libraries(engine_tests PRIVATE
     gateway_lib

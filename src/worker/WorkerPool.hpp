@@ -44,6 +44,7 @@ public:
 
     void Start();
     void Stop();
+    void GracefulShutdown(std::chrono::seconds drain_timeout);
 
     bool EnqueuePayload(NotificationPayload payload, bool is_critical);
 
@@ -74,6 +75,9 @@ private:
     void ProcessPayload(const NotificationPayload& payload, size_t worker_id);
     void ScheduleRetry(NotificationPayload payload, std::chrono::milliseconds delay);
     std::optional<NotificationPayload> PopReadyRetry();
+    bool AllLocalCachesEmpty() const noexcept;
+    bool RetryQueuesEmpty();
+    void DrainRemainingToDlq();
 
     size_t total_threads_;
     size_t critical_count_;
@@ -87,6 +91,8 @@ private:
     std::unique_ptr<DlqManager> dlq_manager_;
 
     std::atomic<bool> running_{false};
+    std::atomic<bool> accepting_{true};
+    std::atomic<size_t> in_flight_count_{0};
     std::atomic<size_t> total_queue_depth_{0};
     std::atomic<size_t> enqueue_rr_{0};
 

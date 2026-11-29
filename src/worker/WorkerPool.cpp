@@ -61,6 +61,7 @@ WorkerPool::~WorkerPool() {
 }
 
 void WorkerPool::Start() {
+    accepting_.store(true, std::memory_order_release);
     if (running_.exchange(true)) {
         return;
     }
@@ -91,19 +92,96 @@ void WorkerPool::Start() {
 }
 
 void WorkerPool::Stop() {
+    accepting_.store(false, std::memory_order_release);
     if (running_.exchange(false)) {
         std::cout << "[WORKER POOL] Signaling all execution loops for defensive teardown...\n";
+        for (auto& worker : workers_) {
+            worker.request_stop();
+        }
+        if (retry_scheduler_.joinable()) {
+            retry_scheduler_.request_stop();
+        }
         cv_.notify_all();
         retry_cv_.notify_all();
         if (retry_scheduler_.joinable()) {
-            retry_scheduler_.request_stop();
             retry_scheduler_.join();
         }
         workers_.clear();
     }
 }
 
+bool WorkerPool::AllLocalCachesEmpty() const noexcept {
+    for (const auto& deque : local_caches_) {
+        if (!deque->Empty()) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool WorkerPool::RetryQueuesEmpty() {
+    std::lock_guard<std::mutex> lock(retry_mutex_);
+    return retry_queue_.empty() && ready_retry_queue_.empty();
+}
+
+void WorkerPool::DrainRemainingToDlq() {
+    for (auto& deque : local_caches_) {
+        while (auto payload = deque->PopBack()) {
+            total_queue_depth_.fetch_sub(1, std::memory_order_relaxed);
+            dlq_manager_->RouteToDeadLetter(
+                *payload, ErrorCategory::TRANSIENT_HTTP_5XX, "shutdown_drain");
+        }
+    }
+
+    std::deque<NotificationPayload> remaining_retries;
+    {
+        std::lock_guard<std::mutex> lock(retry_mutex_);
+        while (!ready_retry_queue_.empty()) {
+            remaining_retries.push_back(std::move(ready_retry_queue_.front()));
+            ready_retry_queue_.pop_front();
+        }
+        has_ready_retries_.store(false, std::memory_order_release);
+
+        while (!retry_queue_.empty()) {
+            remaining_retries.push_back(
+                std::move(const_cast<DelayedRetryItem&>(retry_queue_.top()).payload));
+            retry_queue_.pop();
+        }
+    }
+
+    for (const auto& payload : remaining_retries) {
+        dlq_manager_->RouteToDeadLetter(
+            payload, ErrorCategory::TRANSIENT_HTTP_5XX, "shutdown_drain");
+    }
+}
+
+void WorkerPool::GracefulShutdown(std::chrono::seconds drain_timeout) {
+    accepting_.store(false, std::memory_order_release);
+
+    if (running_.load(std::memory_order_acquire)) {
+        cv_.notify_all();
+        retry_cv_.notify_all();
+
+        const auto deadline = std::chrono::steady_clock::now() + drain_timeout;
+        while (std::chrono::steady_clock::now() < deadline) {
+            if (AllLocalCachesEmpty() &&
+                in_flight_count_.load(std::memory_order_acquire) == 0 &&
+                RetryQueuesEmpty()) {
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+    }
+
+    Stop();
+    DrainRemainingToDlq();
+}
+
 bool WorkerPool::EnqueuePayload(NotificationPayload payload, bool is_critical) {
+    if (!accepting_.load(std::memory_order_acquire)) [[unlikely]] {
+        return false;
+    }
+
     // Backpressure check: shed load if total queue depth exceeds 80% capacity
     size_t current_depth = total_queue_depth_.load(std::memory_order_relaxed);
     if (current_depth * 10 > total_capacity_ * 8) [[unlikely]] {
@@ -271,7 +349,7 @@ void WorkerPool::CriticalWorkerLoop(std::stop_token stop_token, size_t worker_id
             payload = PopReadyRetry();
         }
 
-        if (!payload) {
+        if (!payload && accepting_.load(std::memory_order_relaxed)) {
             auto network_payload = client_.ConsumeMessage("critical-priority");
             if (network_payload) [[likely]] {
                 payload = std::move(*network_payload);
@@ -280,7 +358,9 @@ void WorkerPool::CriticalWorkerLoop(std::stop_token stop_token, size_t worker_id
         }
 
         if (payload) [[likely]] {
+            in_flight_count_.fetch_add(1, std::memory_order_acq_rel);
             ProcessPayload(*payload, worker_id);
+            in_flight_count_.fetch_sub(1, std::memory_order_release);
         } else {
             std::unique_lock<std::mutex> lock(pool_mutex_);
             cv_.wait_for(lock, stop_token, std::chrono::milliseconds(5), [this]() {
@@ -340,7 +420,7 @@ void WorkerPool::DynamicWorkerLoop(std::stop_token stop_token, size_t worker_id)
             }
         }
 
-        if (!payload) {
+        if (!payload && accepting_.load(std::memory_order_relaxed)) {
             auto network_payload = client_.ConsumeMessage("default-priority");
             if (network_payload) [[likely]] {
                 payload = std::move(*network_payload);
@@ -349,7 +429,9 @@ void WorkerPool::DynamicWorkerLoop(std::stop_token stop_token, size_t worker_id)
         }
 
         if (payload) [[likely]] {
+            in_flight_count_.fetch_add(1, std::memory_order_acq_rel);
             ProcessPayload(*payload, worker_id);
+            in_flight_count_.fetch_sub(1, std::memory_order_release);
         } else {
             std::unique_lock<std::mutex> lock(pool_mutex_);
             cv_.wait_for(lock, stop_token, std::chrono::milliseconds(10), [this]() {

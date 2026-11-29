@@ -1,0 +1,125 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  build-and-test:
+    name: Build & Test (${{ matrix.build_type }})
+    runs-on: ubuntu-latest
+
+    strategy:
+      fail-fast: false
+      matrix:
+        build_type: [Release, Debug]
+
+    services:
+      redis:
+        image: redis:7
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 5
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build git libssl-dev libhiredis-dev
+
+      - name: Build and install AMQP-CPP
+        run: |
+          git clone --depth 1 --branch v4.3.26 https://github.com/CopernicaMarketingSoftware/AMQP-CPP.git /tmp/AMQP-CPP
+          cmake -S /tmp/AMQP-CPP -B /tmp/AMQP-CPP/build -G Ninja \
+            -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} \
+            -DAMQP-CPP_BUILD_SHARED=OFF \
+            -DAMQP-CPP_LINUX_TCP=ON
+          cmake --build /tmp/AMQP-CPP/build
+          sudo cmake --install /tmp/AMQP-CPP/build
+
+      - name: Configure CMake
+        run: |
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=${{ matrix.build_type }}
+
+      - name: Build targets
+        run: cmake --build build --target engine_tests notification_engine --parallel
+
+      - name: Run unit tests
+        run: ctest --test-dir build --output-on-failure
+
+  sanitizers:
+    name: Sanitizer (${{ matrix.name }})
+    runs-on: ubuntu-latest
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: address
+            cmake_flag: -DENABLE_ASAN=ON
+            env_key: ASAN_OPTIONS
+            env_val: detect_leaks=1:abort_on_error=1
+          - name: thread
+            cmake_flag: -DENABLE_TSAN=ON
+            env_key: TSAN_OPTIONS
+            env_val: halt_on_error=1:second_deadlock_stack=1
+          - name: undefined
+            cmake_flag: -DENABLE_UBSAN=ON
+            env_key: UBSAN_OPTIONS
+            env_val: print_stacktrace=1:halt_on_error=1
+
+    services:
+      redis:
+        image: redis:7
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 5
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build git libssl-dev libhiredis-dev
+
+      - name: Build and install AMQP-CPP
+        run: |
+          git clone --depth 1 --branch v4.3.26 https://github.com/CopernicaMarketingSoftware/AMQP-CPP.git /tmp/AMQP-CPP
+          cmake -S /tmp/AMQP-CPP -B /tmp/AMQP-CPP/build -G Ninja \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DAMQP-CPP_BUILD_SHARED=OFF \
+            -DAMQP-CPP_LINUX_TCP=ON
+          cmake --build /tmp/AMQP-CPP/build
+          sudo cmake --install /tmp/AMQP-CPP/build
+
+      - name: Configure CMake (${{ matrix.name }})
+        run: |
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            ${{ matrix.cmake_flag }}
+
+      - name: Build engine_tests
+        run: cmake --build build --target engine_tests --parallel
+
+      - name: Run unit tests under ${{ matrix.name }} sanitizer
+        env:
+          ${{ matrix.env_key }}: ${{ matrix.env_val }}
+        run: ctest --test-dir build --output-on-failure
